@@ -60,6 +60,7 @@ class SettingsStore(context: Context) {
             })
             put("contactsNotNow", s.contactsNotNow)
             put("messageRules", encodeMessageRules(s.messageRules))
+            put("buzzOnReconnect", s.buzzOnReconnect)
         }
 
         private fun encodeMessageRules(rules: List<MessageRule>) = JSONArray(
@@ -148,6 +149,7 @@ class SettingsStore(context: Context) {
                 chats = decodeChats(o.optJSONObject("chats")) ?: d.chats,
                 contactsNotNow = o.optBoolean("contactsNotNow", d.contactsNotNow),
                 messageRules = decodeMessageRules(o.optJSONArray("messageRules")) ?: d.messageRules,
+                buzzOnReconnect = o.optBoolean("buzzOnReconnect", d.buzzOnReconnect),
             )
         }
     }

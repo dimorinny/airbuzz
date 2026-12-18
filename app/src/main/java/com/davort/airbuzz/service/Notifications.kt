@@ -97,6 +97,10 @@ object Notifications {
     fun missedShowing(context: Context) =
         context.getSystemService(NotificationManager::class.java).activeNotifications.any { it.id == MISSED_ID }
 
+    fun cancelMissed(context: Context) {
+        context.getSystemService(NotificationManager::class.java).cancel(MISSED_ID)
+    }
+
     private fun builder(context: Context, channel: String, title: String, text: String, fixLabel: String?, fix: Intent) =
         NotificationCompat.Builder(context, channel)
             .setSmallIcon(R.drawable.ic_stat_buzz)

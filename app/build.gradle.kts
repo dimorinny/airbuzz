@@ -26,9 +26,8 @@ android {
         applicationId = "com.davort.airbuzz.custom"
         minSdk = 28
         targetSdk = 36
-        versionCode = 116
-        versionName = "0.9.27-custom"
-        ndk { abiFilters += listOf("arm64-v8a") }
+        versionCode = 117
+        versionName = "0.9.28-custom"
     }
     signingConfigs {
         if (releaseKeystore != null) create("release") {
@@ -40,7 +39,11 @@ android {
         }
     }
     buildTypes {
+        debug {
+            ndk { abiFilters += listOf("arm64-v8a", "x86_64") }
+        }
         release {
+            ndk { abiFilters += listOf("arm64-v8a") }
             isMinifyEnabled = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
             signingConfig = signingConfigs.findByName("release")

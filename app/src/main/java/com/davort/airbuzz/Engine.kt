@@ -41,6 +41,8 @@ import com.davort.airbuzz.data.SettingsStore
 import com.davort.airbuzz.rules.Caller
 import com.davort.airbuzz.rules.Moment
 import com.davort.airbuzz.rules.Outcome
+import com.davort.airbuzz.rules.PendingBuzz
+import com.davort.airbuzz.rules.ReconnectQueue
 import com.davort.airbuzz.rules.Rules
 import com.davort.airbuzz.rules.Settings
 import com.davort.airbuzz.service.Notifications
@@ -196,10 +198,7 @@ class Engine(private val app: Context) {
     private val band = AirBand(app) { line -> note(line); testLine(line) }.also {
         it.onPhase = { testPhases() }
         it.onHealthSync = { syncing -> bandState.value = bandState.value.copy(healthSyncing = syncing) }
-        it.onLink = { up ->
-            bandState.value = bandState.value.copy(linkOpen = up)
-            if (up) linkBack() else linkLost()
-        }
+        it.onLink = { up -> onBandLinkChanged(up) }
         it.onHeardAgain = { onHeardAgain() }
         it.onHeard = { heard() }
         it.onDeaf = { deaf() }
@@ -230,6 +229,14 @@ class Engine(private val app: Context) {
         val missTitle: String? = null,
         /** A message's notification key, so dismissing the notification drops the buzz it would still retry. */
         val alertKey: String? = null,
+        /** Package name for message jobs, used to queue missed alerts for reconnect catch-up. */
+        val pkg: String? = null,
+        /** App display name for message jobs. */
+        val appLabel: String? = null,
+        /** Original ActivityLog entry timestamp for message jobs. */
+        val entryTime: Long = 0L,
+        /** Non-empty when this job is a coalesced reconnect catch-up replay for missed alerts. */
+        val catchUpItems: List<PendingBuzz> = emptyList(),
         val buzzed: () -> Unit = {},
         val done: (BandResult) -> Unit,
     ) {
@@ -250,6 +257,32 @@ class Engine(private val app: Context) {
 
     /** Whether notification [key] is still on the phone; set by the notification listener once it is connected. */
     var isShowing: (String) -> Boolean = { true }
+    /** Current wall-clock moment (DND + screen state); wired to [AlertListener] when bound. */
+    var currentMoment: () -> Moment = {
+        val nm = app.getSystemService(android.app.NotificationManager::class.java)
+        val filter = runCatching { nm?.currentInterruptionFilter }.getOrNull()
+        val dnd = filter != null &&
+            filter != android.app.NotificationManager.INTERRUPTION_FILTER_ALL &&
+            filter != android.app.NotificationManager.INTERRUPTION_FILTER_UNKNOWN
+        val pm = app.getSystemService(PowerManager::class.java)
+        val km = app.getSystemService(android.app.KeyguardManager::class.java)
+        val inUse = pm?.isInteractive == true && km?.isKeyguardLocked == false
+        moment(doNotDisturb = dnd, phoneInUse = inUse)
+    }
+    /** Unread missed message buzzes queued to deliver once the Fitbit Air reconnects. */
+    internal val reconnectQueue = ReconnectQueue()
+    /** Wall-clock time source; overridable in unit tests. */
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+    /** Delay after BLE link-up before delivering catch-up buzzes (just past AirBand.SETTLE_MS). */
+    internal var reconnectDeliverDelayMs: Long = RECONNECT_DELIVER_DELAY_MS
+    /** Retry window for message buzzes; overridable in unit tests. */
+    internal var messageRetryForMs: Long = MESSAGE_RETRY_FOR_MS
+    /** Executes a [BandCommand] on the Fitbit Air; overridable in unit tests. */
+    internal var runBand: (BandCommand, () -> Unit, (BandResult) -> Unit) -> Unit = { cmd, buzzed, done ->
+        band.run(cmd, buzzed, done)
+    }
+    private var catchUpRequireOpenLink = true
+    private val catchUpRunnable = Runnable { deliverReconnectCatchUp(catchUpRequireOpenLink) }
 
     private val queue = ArrayDeque<Job>()
     private var running: Job? = null
@@ -318,14 +351,22 @@ class Engine(private val app: Context) {
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_SCREEN_ON)
         }
-        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        // Protected system broadcasts sent by non-SYSTEM_UID system processes (SystemUI sends ACTION_USER_PRESENT;
+        // Bluetooth service sends ACTION_STATE_CHANGED) are silently filtered out on Android 14+ when registered with
+        // RECEIVER_NOT_EXPORTED, so use RECEIVER_EXPORTED for these OS-protected actions.
+        ContextCompat.registerReceiver(app, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
         // Pause and Turn off are set from the screens, so follow the settings rather than each place that changes them.
         MainScope().launch { store.settings.collect(::onSettings) }
     }
 
     fun setEnabled(on: Boolean) {
         store.update { it.copy(enabled = on) }
-        if (!on) { band.shutdown(); linkBack(); clearSilentWarning() }
+        if (!on) {
+            band.shutdown()
+            linkBack(reconnected = false)
+            clearSilentWarning()
+            clearReconnectQueue("AirBuzz turned off")
+        }
     }
 
     // Calls
@@ -460,9 +501,10 @@ class Engine(private val app: Context) {
                 log.add(entry)
                 val start = SystemClock.elapsedRealtime()
                 var latency: Long? = null
-                queue.addLast(Job(BandCommand.Taps(action.taps, cmdStrength), giveUpAt = start + MESSAGE_RETRY_FOR_MS,
+                queue.addLast(Job(BandCommand.Taps(action.taps, cmdStrength), giveUpAt = start + messageRetryForMs,
                     what = "$appLabel message (${action.taps}×)", alertAt = start,
-                    missTitle = "${if (who != null) "$who on $appLabel" else "$appLabel message"} · your Fitbit Air didn’t buzz", alertKey = key,
+                    missTitle = "${if (who != null) "$who on $appLabel" else "$appLabel message"} · your Fitbit Air didn’t buzz",
+                    alertKey = key, pkg = pkg, appLabel = appLabel, entryTime = entry.time,
                     buzzed = { latency = SystemClock.elapsedRealtime() - start }) { r ->
                     log.updateLast({ it.time == entry.time && it.pkg == pkg }) {
                         if (r.taps > 0) it.copy(latencyMs = latency)
@@ -566,7 +608,7 @@ class Engine(private val app: Context) {
         bandState.value = bandState.value.copy(busy = true)
         band.keepLinkOpen = settings.enabled && OPEN_LINK
         job.tries++
-        band.run(job.cmd, {
+        runBand(job.cmd, {
             if (job.what != null) {
                 val after = SystemClock.elapsedRealtime() - job.alertAt
                 note("First buzz ${seconds(after)} after the ${job.what} arrived" + if (job.tries > 1) ", on try ${job.tries}" else "")
@@ -586,7 +628,8 @@ class Engine(private val app: Context) {
             // Messages waiting together try as one, so a silent spell costs one try per round rather than one per
             // message (17 Nov: five messages made 37 connects in 3.4 min). Each keeps its own window (Davor, 17 Nov).
             val now = SystemClock.elapsedRealtime()
-            val message = job.alertKey != null
+            val isCatchUp = job.catchUpItems.isNotEmpty()
+            val message = job.alertKey != null && !isCatchUp
             val group = if (message) waiting.filter { it.alertKey != null } + job else listOf(job)
             if (r.bandSilent && message) group.forEach { it.sawSilent = true }
             val wait = when {
@@ -605,7 +648,7 @@ class Engine(private val app: Context) {
             val missTitles = mutableListOf<String>()
             bandState.value = bandState.value.copy(
                 busy = false,
-                lastReachedAt = if (r.taps > 0) System.currentTimeMillis() else bandState.value.lastReachedAt,
+                lastReachedAt = if (r.taps > 0) clockMs() else bandState.value.lastReachedAt,
                 lastError = if (!failed) null else if (retry) bandState.value.lastError else r.message,
                 notAnswering = if (!failed) false else if (retry) bandState.value.notAnswering else r.bandSilent,
             )
@@ -623,17 +666,44 @@ class Engine(private val app: Context) {
             } else if (failed && job.seen) {
                 note("Not retrying: the message was seen on the phone")
                 job.done(seen())
+            } else if (isCatchUp) {
+                if (r.taps > 0) {
+                    clearProblem()
+                    linkBack(reconnected = false)
+                    job.catchUpItems.forEach { item ->
+                        log.updateLast({ it.time == item.entryTime && it.pkg == item.pkg }) {
+                            it.copy(result = Result.BUZZED, reason = RECONNECT_REASON, taps = item.taps)
+                        }
+                    }
+                    if (reconnectQueue.isEmpty) {
+                        Notifications.cancelMissed(app)
+                        missedShown = 0
+                    }
+                    note("Delivered ${job.catchUpItems.size} missed alert${if (job.catchUpItems.size == 1) "" else "s"} on reconnect (${r.taps}×)")
+                } else if (failed && settings.enabled && settings.buzzOnReconnect) {
+                    reconnectQueue.requeue(job.catchUpItems, clockMs())
+                    note("Reconnect catch-up didn’t reach the Fitbit Air (${r.message}); waiting for next reconnect")
+                }
+                job.done(r)
             } else {
                 if (failed) note("Gave up: ${r.message}")
                 if (failed) job.missTitle?.let(missTitles::add)
-                if (r.taps > 0) { clearProblem(); linkBack() }
+                if (r.taps > 0) { clearProblem(); linkBack(reconnected = false) }
                 job.done(r)
-                if (r.taps > 0 && message) coverWaiting(r)
+                if (failed && message) enqueueForReconnect(job)
+                if (r.taps > 0 && message) {
+                    coverWaiting(r)
+                    coverPendingReconnect(job)
+                }
             }
             if (ending.isNotEmpty()) {
                 note("Gave up too: ${ending.size} other waiting message${if (ending.size == 1) "" else "s"}, out of time")
                 waiting.removeAll(ending.toSet())
-                ending.forEach { it.missTitle?.let(missTitles::add); it.done(r) }
+                ending.forEach {
+                    it.missTitle?.let(missTitles::add)
+                    it.done(r)
+                    enqueueForReconnect(it)
+                }
             }
             if (missTitles.isNotEmpty()) missed(missTitles, r, call = job.ringKey != null, silent = job.sawSilent || ending.any { it.sawSilent })
             if (message && waiting.any { it.alertKey != null }) retryMessagesIn(wait)
@@ -718,7 +788,7 @@ class Engine(private val app: Context) {
     }
 
     /** The Air answers again after a silent spell, so messages waiting out that spell try now rather than at their timer. */
-    private fun onHeardAgain() {
+    internal fun onHeardAgain() {
         // Home stops saying "not answering" now, not at the next buzz: on 19 Nov the Air answered at 12:34 with no
         // message left to send, and Home kept the warning. The missed-alert notification stays.
         if (bandState.value.notAnswering) {
@@ -726,6 +796,7 @@ class Engine(private val app: Context) {
             if (problem?.cause == Cause.SILENT) clearProblem()
         }
         if (waiting.any { it.alertKey != null }) retryMessages()
+        else if (settings.buzzOnReconnect && !reconnectQueue.isEmpty) scheduleCatchUp(0L, requireOpenLink = false)
     }
 
     // The open link hearing nothing for 20 min (AirBand.DEAF_MS) means the Air isn't answering, as in the silent spells
@@ -773,11 +844,18 @@ class Engine(private val app: Context) {
         BandResult(true, why, null, 0, 0, 0, 0, 0, "new", emptyMap())
 
     /** The user dismissed message notification [key], so its buzz isn't wanted any more if it is still waiting. */
-    fun onMessageDismissed(key: String) = dropSeen("Message dismissed") { it.alertKey == key }
+    fun onMessageDismissed(key: String) {
+        dropSeen("Message dismissed") { it.alertKey == key || (it.catchUpItems.size == 1 && it.catchUpItems[0].alertKey == key) }
+        if (reconnectQueue.removeByKey(key)) {
+            note("Message dismissed; dropped from reconnect queue")
+            if (reconnectQueue.isEmpty) main.removeCallbacks(catchUpRunnable)
+        }
+    }
 
     /** The phone was unlocked, so every message still waiting to buzz has been seen. */
-    private fun onUnlocked() {
-        dropSeen("Phone unlocked") { it.alertKey != null }
+    internal fun onUnlocked() {
+        dropSeen("Phone unlocked") { it.alertKey != null || it.catchUpItems.isNotEmpty() }
+        clearReconnectQueue("Phone unlocked")
         // The timer below stops while the phone sleeps, so unlocking checks again.
         checkLinkDown()
     }
@@ -792,7 +870,13 @@ class Engine(private val app: Context) {
     private var linkWarned = false
     private val linkDownCheck = Runnable { checkLinkDown() }
 
+    internal fun onBandLinkChanged(up: Boolean) {
+        bandState.value = bandState.value.copy(linkOpen = up)
+        if (up) linkBack(reconnected = true) else linkLost()
+    }
+
     private fun linkLost() {
+        main.removeCallbacks(catchUpRunnable)
         if (linkDownAt != 0L) return
         linkDownAt = SystemClock.elapsedRealtime()
         main.removeCallbacks(linkDownCheck)
@@ -809,7 +893,7 @@ class Engine(private val app: Context) {
     }
 
     /** The link is back, a command reached the Air, or the link isn't wanted (AirBuzz off, Bluetooth off). */
-    private fun linkBack() {
+    private fun linkBack(reconnected: Boolean = false) {
         main.removeCallbacks(linkDownCheck)
         linkDownAt = 0L
         if (linkWarned) note("Home no longer shows the Fitbit Air out of reach")
@@ -817,6 +901,103 @@ class Engine(private val app: Context) {
         if (linkWarned || outOfReach) bandState.value = bandState.value.copy(lastError = null, notAnswering = false)
         linkWarned = false
         if (outOfReach) clearProblem()
+        if (reconnected && settings.enabled && settings.buzzOnReconnect && !reconnectQueue.isEmpty) {
+            scheduleCatchUp(reconnectDeliverDelayMs, requireOpenLink = true)
+        }
+    }
+
+    private fun enqueueForReconnect(job: Job) {
+        if (!settings.buzzOnReconnect || !settings.enabled) return
+        val key = job.alertKey ?: return
+        if (!isShowing(key)) return
+        val pkg = job.pkg ?: return
+        val tapsCmd = job.cmd as? BandCommand.Taps ?: return
+        reconnectQueue.add(
+            PendingBuzz(
+                alertKey = key,
+                pkg = pkg,
+                appLabel = job.appLabel ?: pkg,
+                entryTime = job.entryTime,
+                taps = tapsCmd.count,
+                strong = tapsCmd.strength == AirHaptics.HIGH,
+                queuedAtMs = clockMs(),
+            ),
+            nowMs = clockMs(),
+        )
+        note("Queued missed ${job.appLabel ?: pkg} buzz (${tapsCmd.count}×) for Fitbit Air reconnect")
+    }
+
+    private fun coverPendingReconnect(deliveredJob: Job) {
+        if (reconnectQueue.isEmpty) return
+        val tapsCmd = deliveredJob.cmd as? BandCommand.Taps ?: return
+        val covered = reconnectQueue.drainCoveredBy(tapsCmd.count, tapsCmd.strength == AirHaptics.HIGH, clockMs())
+        if (covered.isNotEmpty()) {
+            covered.forEach { item ->
+                log.updateLast({ it.time == item.entryTime && it.pkg == item.pkg }) {
+                    it.copy(result = Result.BUZZED, reason = RECONNECT_REASON, taps = item.taps)
+                }
+            }
+            note("That buzz also covered ${covered.size} pending reconnect alert${if (covered.size == 1) "" else "s"}")
+            if (reconnectQueue.isEmpty) {
+                main.removeCallbacks(catchUpRunnable)
+                Notifications.cancelMissed(app)
+                missedShown = 0
+            }
+        }
+        if (!reconnectQueue.isEmpty && settings.buzzOnReconnect) {
+            scheduleCatchUp(500L, requireOpenLink = false)
+        }
+    }
+
+    private fun clearReconnectQueue(why: String) {
+        main.removeCallbacks(catchUpRunnable)
+        val n = reconnectQueue.clear()
+        if (n > 0) note("$why; cleared $n pending reconnect buzz${if (n == 1) "" else "es"}")
+    }
+
+    private fun scheduleCatchUp(delayMs: Long, requireOpenLink: Boolean) {
+        main.removeCallbacks(catchUpRunnable)
+        catchUpRequireOpenLink = requireOpenLink
+        if (delayMs <= 0L) deliverReconnectCatchUp(requireOpenLink)
+        else main.postDelayed(catchUpRunnable, delayMs)
+    }
+
+    private fun deliverReconnectCatchUp(requireOpenLink: Boolean) {
+        main.removeCallbacks(catchUpRunnable)
+        if (!settings.enabled || !settings.buzzOnReconnect) {
+            reconnectQueue.clear()
+            return
+        }
+        if (!active || reconnectQueue.isEmpty) return
+        if (requireOpenLink && !bandState.value.linkOpen) return
+        if (running != null || queue.isNotEmpty() || waiting.isNotEmpty()) return
+        val m = currentMoment()
+        if (m.phoneInUse) {
+            clearReconnectQueue("Phone in use")
+            return
+        }
+        Rules.quietReason(settings, m)?.let { quiet ->
+            note("Deferred reconnect catch-up ($quiet)")
+            return
+        }
+        val batch = reconnectQueue.takeBatch(clockMs(), isShowing)
+        if (batch == null) {
+            note("No unread missed alerts left to deliver on reconnect")
+            return
+        }
+        val cmdStrength = if (batch.strong) AirHaptics.HIGH else AirHaptics.LOW
+        val start = SystemClock.elapsedRealtime()
+        note("Fitbit Air reconnected; delivering ${batch.items.size} missed alert${if (batch.items.size == 1) "" else "s"} (${batch.taps}×${if (batch.strong) " strong" else ""})")
+        queue.addLast(
+            Job(
+                cmd = BandCommand.Taps(batch.taps, cmdStrength),
+                giveUpAt = start + messageRetryForMs,
+                what = "reconnect catch-up (${batch.items.size} alert${if (batch.items.size == 1) "" else "s"}, ${batch.taps}×)",
+                alertAt = start,
+                catchUpItems = batch.items,
+            ) {}
+        )
+        pump()
     }
 
     private fun dropSeen(why: String, match: (Job) -> Boolean) {
@@ -872,6 +1053,7 @@ class Engine(private val app: Context) {
         main.removeCallbacks(pauseEnded)
         val left = s.pausedUntil - System.currentTimeMillis()
         if (s.enabled && left > 0) main.postDelayed(pauseEnded, left)
+        if (!s.buzzOnReconnect) clearReconnectQueue("Buzz on reconnect turned off")
         checkBluetooth()
         // With [OPEN_LINK] the link stays up while AirBuzz is on, paused included, since chosen callers still ring.
         if (!band.busy) band.keepLinkOpen = s.enabled && OPEN_LINK
@@ -1013,5 +1195,9 @@ class Engine(private val app: Context) {
         const val LONG_SILENCE_MS = 30 * 60_000L
         /** How long the open link must be gone before Home says the Air is out of reach. */
         const val LINK_DOWN_WARN_MS = 10 * 60_000L
+        /** Wait past AirBand.SETTLE_MS (3 s) on BLE reconnect so catch-up reuses the warm open link. */
+        const val RECONNECT_DELIVER_DELAY_MS = 3_200L
+        /** ActivityLog reason marker for missed alerts delivered automatically on BLE reconnect. */
+        const val RECONNECT_REASON = "delivered on reconnect"
     }
 }

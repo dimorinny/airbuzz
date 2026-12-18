@@ -122,6 +122,8 @@ data class Settings(
     val contactsNotNow: Boolean = false,
     /** User-configured message vibration rules evaluated top-down; first matching enabled rule wins. */
     val messageRules: List<MessageRule> = emptyList(),
+    /** Automatically deliver unread missed message buzzes when the Fitbit Air reconnects. */
+    val buzzOnReconnect: Boolean = true,
 )
 
 /** Who is calling, as far as the call notification says. */

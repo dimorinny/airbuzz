@@ -743,6 +743,8 @@ fun describe(e: Entry): Pair<String, String> {
     val detail = when (e.fate) {
         Fate.BUZZED -> when {
             call -> "$callWord, " + (e.rangMs?.let { "rang ${it / 1000} s" } ?: "ringing")
+            e.reason == com.davort.airbuzz.Engine.RECONNECT_REASON ->
+                if (e.taps != null) "Buzzed ${e.taps}× · on reconnect" else "Buzzed · on reconnect"
             e.count > 1 -> "${e.count} messages, 1 buzz"
             e.taps != null -> "Buzzed ${e.taps}×"
             else -> "Buzzed"

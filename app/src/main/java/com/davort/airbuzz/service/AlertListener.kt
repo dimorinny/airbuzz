@@ -170,6 +170,7 @@ class AlertListener : NotificationListenerService() {
         // Android answers null while the listener isn't bound, and throws SecurityException when it is unbound mid-call;
         // either way a late buzz goes ahead as before.
         engine.isShowing = { key -> runCatching { getActiveNotifications(arrayOf(key)) }.getOrNull()?.isNotEmpty() ?: true }
+        engine.currentMoment = { moment() }
         // The chat sheet's "On your phone now": chats of an app with a notification showing (issue #33).
         engine.chatsOnPhone = { pkg ->
             (runCatching { activeNotifications }.getOrNull() ?: emptyArray())

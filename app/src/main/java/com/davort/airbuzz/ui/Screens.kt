@@ -130,6 +130,18 @@ fun SettingsScreen(engine: Engine, s: Settings, go: (Screen) -> Unit) {
                 TwoLine("Missed alerts", Modifier.weight(1f)) { Sub(missed) }
                 GlyphIcon(Glyph.CHEVRON, 22.dp, a.muted)
             }
+        }, {
+            GroupRow({ engine.store.update { it.copy(buzzOnReconnect = !it.buzzOnReconnect) } }) {
+                CurveIcon(Curve.LINK, 20.dp, a.muted, 1.8f, Modifier.align(Alignment.Top).padding(top = 2.dp))
+                TwoLine("Buzz on reconnect", Modifier.weight(1f)) {
+                    Sub("Deliver unread missed alerts when your Fitbit Air returns")
+                }
+                AirSwitch(
+                    s.buzzOnReconnect,
+                    { on -> engine.store.update { it.copy(buzzOnReconnect = on) } },
+                    Modifier.semantics { contentDescription = "Buzz on reconnect switch" },
+                )
+            }
         }))
         Group(listOf<@Composable () -> Unit>(
             { GroupRow({ go(Screen.SETUP) }) {
