@@ -74,6 +74,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -129,7 +130,7 @@ private val Screen.parent get() = when (this) {
     else -> Screen.HOME
 }
 
-enum class SheetKind { PEOPLE, APPS, PATTERN, QUIET, PAUSE, CHATS }
+enum class SheetKind { PEOPLE, APPS, PATTERN, QUIET, PAUSE, CHATS, MESSAGE_RULE }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -176,7 +177,9 @@ fun App(engine: Engine, settings: AirSettings) {
     // The app whose chats the chat sheet shows, and whether Apps that buzz opened it, so Done goes back there.
     var chatPkg by rememberSaveable { mutableStateOf("") }
     var chatsFromApps by rememberSaveable { mutableStateOf(false) }
+    var editingRuleId by rememberSaveable { mutableStateOf<String?>(null) }
     val openChats: (String, Boolean) -> Unit = { pkg, fromApps -> chatPkg = pkg; chatsFromApps = fromApps; sheet = SheetKind.CHATS }
+    val openRule: (String?) -> Unit = { id -> editingRuleId = id; sheet = SheetKind.MESSAGE_RULE }
     var licence by rememberSaveable { mutableIntStateOf(0) }
     // Test buzz and the setup checklist each have more than one way in, so Back returns to the page that opened them,
     // such as Settings rather than Home (issue #10). Activity opens only from Home.
@@ -205,7 +208,7 @@ fun App(engine: Engine, settings: AirSettings) {
                 CompositionLocalProvider(LocalPageShare provides PageShare(this@SharedTransitionLayout, this, screen == Screen.ACTIVITY)) {
                     when (shown) {
                         Screen.ACTIVITY -> ActivityScreen(engine, open, { openChats(it, false) }, back)
-                        else -> Home(engine, settings, sheet, go, open)
+                        else -> Home(engine, settings, sheet, editingRuleId, go, open, openRule)
                     }
                 }
             }
@@ -241,6 +244,7 @@ fun App(engine: Engine, settings: AirSettings) {
             SheetKind.QUIET -> QuietSheet(engine, settings, close)
             SheetKind.PAUSE -> PauseSheet(engine, settings, close)
             SheetKind.CHATS -> ChatsSheet(engine, settings, chatPkg) { sheet = if (chatsFromApps) SheetKind.APPS else null }
+            SheetKind.MESSAGE_RULE -> MessageRuleSheet(engine, settings, editingRuleId, close)
             null -> {}
         }
     }
@@ -273,7 +277,13 @@ fun quietRules(s: AirSettings): List<String> = buildList {
     if (s.quietInUse) add("while I use my phone")
 }
 
-fun tapsWord(n: Int) = when (n) { 1 -> "once"; 2 -> "twice"; else -> "three times" }
+fun tapsWord(n: Int) = when (n) {
+    1 -> "once"
+    2 -> "twice"
+    3 -> "three times"
+    4 -> "four times"
+    else -> "five times"
+}
 
 fun timeOf(ms: Long): String = DateFormat.getTimeInstance(DateFormat.SHORT).format(Date(ms))
 
@@ -288,7 +298,15 @@ fun lastReached(bandReachedAt: Long?, entries: List<Entry>): Long? =
     listOfNotNull(bandReachedAt, entries.lastOrNull { it.fate == Fate.BUZZED }?.time).maxOrNull()
 
 @Composable
-fun Home(engine: Engine, s: AirSettings, sheet: SheetKind?, go: (Screen) -> Unit, open: (SheetKind) -> Unit) {
+fun Home(
+    engine: Engine,
+    s: AirSettings,
+    sheet: SheetKind?,
+    editingRuleId: String? = null,
+    go: (Screen) -> Unit,
+    open: (SheetKind) -> Unit,
+    openRule: (String?) -> Unit = {},
+) {
     val context = LocalContext.current
     val a = LocalAirColors.current
     val entries by engine.log.entries.collectAsStateWithLifecycle()
@@ -390,29 +408,93 @@ fun Home(engine: Engine, s: AirSettings, sheet: SheetKind?, go: (Screen) -> Unit
             }
             val apps = nameLadder(names, "no apps yet", "app", "apps")
             val oneSender = s.apps.size == 1 && s.chats[s.apps.first()].let { it == null || it.size == 1 }
-            Group(listOf(
-                { RuleItem("Calls", "Rings until answered") {
-                    Sentence(listOf(
-                        Part.Words("When"),
-                        Part.Blank("People who ring", who[0], open = sheet == SheetKind.PEOPLE, shorter = who.drop(1)) { open(SheetKind.PEOPLE) },
-                        Part.Words((if (one) "calls" else "call") + " from any app, ring my Fitbit Air."),
-                    ))
-                } },
-                { RuleItem("Messages", "Max 1 buzz per 15 s") {
-                    Sentence(listOf(
-                        Part.Words("When"),
-                        Part.Blank("Apps that buzz", apps[0], open = sheet == SheetKind.APPS, shorter = apps.drop(1)) { open(SheetKind.APPS) },
-                        Part.Words(if (oneSender) "messages, buzz" else "message, buzz"),
-                        Part.Blank("Buzzes per message", tapsWord(s.messageTaps), after = ".", open = sheet == SheetKind.PATTERN) { open(SheetKind.PATTERN) },
-                    ))
-                } },
-                { RuleItem("Quiet", if (ringsAnyway(s) == null) "Calls too" else ringingAnyway(s).size.let { n -> if (n == 1) "1 person rings anyway" else "$n people ring anyway" }) {
-                    Sentence(listOf(
-                        Part.Words("Stay quiet"),
-                        Part.Blank("When to stay quiet", summarizeQuiet(quietRules(s)), after = ".", open = sheet == SheetKind.QUIET) { open(SheetKind.QUIET) },
-                    ))
-                } },
-            ))
+            val hasCustomRules = s.messageRules.isNotEmpty()
+            val ruleItems = buildList<@Composable () -> Unit> {
+                add {
+                    RuleItem("Calls", "Rings until answered") {
+                        Sentence(listOf(
+                            Part.Words("When"),
+                            Part.Blank("People who ring", who[0], open = sheet == SheetKind.PEOPLE, shorter = who.drop(1)) { open(SheetKind.PEOPLE) },
+                            Part.Words((if (one) "calls" else "call") + " from any app, ring my Fitbit Air."),
+                        ))
+                    }
+                }
+                s.messageRules.forEachIndexed { idx, rule ->
+                    add {
+                        val ruleOpen = sheet == SheetKind.MESSAGE_RULE && editingRuleId == rule.id
+                        val appWord = rule.pkg?.let { appLabel(context, it) } ?: "any app"
+                        val (condVerb, condVal) = ruleConditionParts(rule)
+                        val leftLabel = if (rule.enabled) "Message rule ${idx + 1}" else "Message rule ${idx + 1} · Off"
+                        val captionColor = if (rule.enabled) a.accent else a.muted
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 16.dp)
+                                .alpha(if (rule.enabled) 1f else 0.55f),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            LabelRow(leftLabel) { Label(ruleCaption(rule), color = captionColor) }
+                            Sentence(listOf(
+                                Part.Words("When"),
+                                Part.Blank("Rule ${idx + 1} app", appWord, open = ruleOpen) { openRule(rule.id) },
+                                Part.Words(condVerb),
+                                Part.Blank("Rule ${idx + 1} condition", condVal, after = ",", open = ruleOpen) { openRule(rule.id) },
+                                Part.Words("buzz"),
+                                Part.Blank("Rule ${idx + 1} buzzes", tapsWord(rule.taps), after = ".", open = ruleOpen) { openRule(rule.id) },
+                            ))
+                        }
+                    }
+                }
+                add {
+                    val otherEmpty = hasCustomRules && s.apps.isEmpty()
+                    RuleItem(
+                        label = if (hasCustomRules) "Other messages" else "Messages",
+                        caption = when {
+                            otherEmpty -> "Optional · off"
+                            hasCustomRules -> "Fallback · max 1 per 15 s"
+                            else -> "Max 1 buzz per 15 s"
+                        },
+                    ) {
+                        if (otherEmpty) {
+                            Sentence(listOf(
+                                Part.Words("Other messages stay silent. Pick"),
+                                Part.Blank("Apps that buzz", "apps", open = sheet == SheetKind.APPS) { open(SheetKind.APPS) },
+                                Part.Words("to buzz"),
+                                Part.Blank("Buzzes per message", tapsWord(s.messageTaps), after = ".", open = sheet == SheetKind.PATTERN) { open(SheetKind.PATTERN) },
+                            ))
+                        } else {
+                            Sentence(listOf(
+                                Part.Words(if (hasCustomRules) "Otherwise," else "When"),
+                                Part.Blank("Apps that buzz", apps[0], open = sheet == SheetKind.APPS, shorter = apps.drop(1)) { open(SheetKind.APPS) },
+                                Part.Words(
+                                    if (hasCustomRules) {
+                                        if (oneSender) "buzzes" else "buzz"
+                                    } else {
+                                        if (oneSender) "messages, buzz" else "message, buzz"
+                                    }
+                                ),
+                                Part.Blank("Buzzes per message", tapsWord(s.messageTaps), after = ".", open = sheet == SheetKind.PATTERN) { open(SheetKind.PATTERN) },
+                            ))
+                        }
+                    }
+                }
+                add {
+                    GroupRow(onClick = { openRule(null) }, vertical = 14.dp) {
+                        GlyphIcon(Glyph.PLUS, 20.dp, a.accent)
+                        Text("Add message rule", style = Type.bodyMedium, color = a.accent, modifier = Modifier.weight(1f))
+                        if (hasCustomRules) Label("Priority order")
+                    }
+                }
+                add {
+                    RuleItem("Quiet", if (ringsAnyway(s) == null) "Calls too" else ringingAnyway(s).size.let { n -> if (n == 1) "1 person rings anyway" else "$n people ring anyway" }) {
+                        Sentence(listOf(
+                            Part.Words("Stay quiet"),
+                            Part.Blank("When to stay quiet", summarizeQuiet(quietRules(s)), after = ".", open = sheet == SheetKind.QUIET) { open(SheetKind.QUIET) },
+                        ))
+                    }
+                }
+            }
+            Group(ruleItems)
 
             Spacer(Modifier.weight(1f))
             val recent = entries.filter { it.kind != Kind.TEST }.takeLast(3).reversed()
@@ -662,6 +744,7 @@ fun describe(e: Entry): Pair<String, String> {
         Fate.BUZZED -> when {
             call -> "$callWord, " + (e.rangMs?.let { "rang ${it / 1000} s" } ?: "ringing")
             e.count > 1 -> "${e.count} messages, 1 buzz"
+            e.taps != null -> "Buzzed ${e.taps}×"
             else -> "Buzzed"
         }
         Fate.FAILED -> if (call) "$callWord, couldn’t reach your Fitbit Air" else "Couldn’t reach your Fitbit Air"

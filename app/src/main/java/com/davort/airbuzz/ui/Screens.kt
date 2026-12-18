@@ -773,6 +773,7 @@ private fun sheetName(kind: SheetKind) = when (kind) {
     SheetKind.PAUSE -> "Pause"
     SheetKind.PATTERN -> "Pattern"
     SheetKind.CHATS -> "Chats"
+    SheetKind.MESSAGE_RULE -> "Message rule"
 }
 
 @Composable

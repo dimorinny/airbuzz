@@ -23,11 +23,11 @@ android {
     namespace = "com.davort.airbuzz"
     compileSdk = 36
     defaultConfig {
-        applicationId = "com.davort.airbuzz"
+        applicationId = "com.davort.airbuzz.custom"
         minSdk = 28
         targetSdk = 36
-        versionCode = 115
-        versionName = "0.9.26"
+        versionCode = 116
+        versionName = "0.9.27-custom"
         ndk { abiFilters += listOf("arm64-v8a") }
     }
     signingConfigs {
@@ -53,6 +53,14 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
     buildFeatures { compose = true }
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            System.getProperty("airbuzz.screenshot.dir")?.let { dir ->
+                it.systemProperty("airbuzz.screenshot.dir", dir)
+            }
+        }
+    }
 }
 
 tasks.named("preBuild") { dependsOn(syncLicenceAssets) }
@@ -69,6 +77,10 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     debugImplementation("androidx.compose.ui:ui-tooling")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
     implementation("androidx.compose.ui:ui-tooling-preview")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.14.1")
+    testImplementation(platform("androidx.compose:compose-bom:2024.12.01"))
+    testImplementation("androidx.compose.ui:ui-test-junit4")
 }

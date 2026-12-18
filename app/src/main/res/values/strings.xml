@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">AirBuzz</string>
-    <string name="listener_label">AirBuzz alerts</string>
+    <string name="app_name">AirBuzz Custom</string>
+    <string name="listener_label">AirBuzz Custom alerts</string>
 </resources>

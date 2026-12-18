@@ -301,17 +301,18 @@ fun SheetLayer(visible: Boolean, onDismiss: () -> Unit, full: Boolean = false, c
 /** A picker's body: serif title (decision 30), the body, and one full-width button. [SheetLayer] draws the sheet. */
 @Composable
 fun Sheet(title: String, onClose: () -> Unit, action: String = "Done", onAction: () -> Unit = onClose, actionShown: Boolean = true,
-          content: @Composable ColumnScope.() -> Unit) =
-    SheetBody(title, action, onAction, actionShown, content)
+          actionEnabled: Boolean = true, content: @Composable ColumnScope.() -> Unit) =
+    SheetBody(title, action, onAction, actionShown, actionEnabled, content)
 
 /** A sheet hides its button while a search has the keyboard up, so the results get the room (Davor, 24 Nov). */
 @Composable
-fun SheetBody(title: String, action: String, onAction: () -> Unit, actionShown: Boolean = true, content: @Composable ColumnScope.() -> Unit) {
+fun SheetBody(title: String, action: String, onAction: () -> Unit, actionShown: Boolean = true, actionEnabled: Boolean = true,
+              content: @Composable ColumnScope.() -> Unit) {
     val a = LocalAirColors.current
     Column(Modifier.padding(start = 20.dp, end = 20.dp, top = Space.TIGHT.dp, bottom = Space.SECTION.dp), verticalArrangement = Arrangement.spacedBy(Space.TIGHT.dp)) {
         Text(title, style = Type.heading, color = a.ink)
         content()
-        if (actionShown) Pill(action, onAction, Modifier.fillMaxWidth())
+        if (actionShown) Pill(action, onAction, Modifier.fillMaxWidth(), enabled = actionEnabled)
     }
 }
 
@@ -656,7 +657,15 @@ fun AppsSheet(engine: Engine, s: Settings, onClose: () -> Unit, openChats: (Stri
     // Chosen apps first, then messaging and email apps, then the ones that notified most this week, then by name.
     // Order is fixed while open.
     val ordered = remember(apps == null) { apps?.sortedWith(appOrder(s, talkApps(context), weekCounts)) }
-    Sheet("Apps that buzz", onClose) {
+    val title = if (s.messageRules.isNotEmpty()) "Other message apps" else "Apps that buzz"
+    Sheet(title, onClose) {
+        if (s.messageRules.isNotEmpty()) {
+            Text(
+                "Optional fallback for messages that don’t match your rules above.",
+                style = Type.small,
+                color = a.muted,
+            )
+        }
         SearchField(query, "Search apps") { query = it }
         // Lazy, so only the rows on screen are built and only their icons load.
         val shown = ordered.orEmpty().filter { query.isBlank() || it.label.contains(query, ignoreCase = true) }

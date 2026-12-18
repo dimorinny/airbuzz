@@ -72,7 +72,7 @@ class AlertListener : NotificationListenerService() {
             engine.onMissedCall(setOf(sbn.packageName) + if (sbn.packageName == dialer) CALL_SCREENS else emptySet(), appLabel(sbn.packageName))
         }
         val summary = n.flags and Notification.FLAG_GROUP_SUMMARY != 0
-        if (!isMessage(n) && !(summary && isMessage(n, summaryToo = true) && sbn.packageName in engine.settings.apps)) {
+        if (!isMessage(n) && !(summary && isMessage(n, summaryToo = true) && Rules.isExplicitlyWatchedApp(sbn.packageName, engine.settings))) {
             noteDropped(sbn, notMessageReason(n)); return
         }
         val ex = n.extras
@@ -284,7 +284,7 @@ class AlertListener : NotificationListenerService() {
      * message that never buzzed leaves a trace (a tester's Reddit chats left none, 26 Nov). Only the app's name.
      */
     private fun noteDropped(sbn: StatusBarNotification, why: String) {
-        if (sbn.packageName !in engine.settings.apps) return
+        if (!Rules.isExplicitlyWatchedApp(sbn.packageName, engine.settings)) return
         if (dropped.put(sbn.key, why) == why) return
         if (dropped.size > 200) dropped.clear()
         engine.note("Notification from ${appLabel(sbn.packageName)} not counted as a new message: $why")
@@ -343,6 +343,12 @@ class AlertListener : NotificationListenerService() {
         val chatId = if (Build.VERSION.SDK_INT >= 30) n.shortcutId?.takeIf { style != null } else null
         val group = style?.isGroupConversation == true
         val title = n.extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+        val convTitle = n.extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+        val bigText = n.extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        val plainText = n.extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        val styleText = style?.messages?.lastOrNull()?.text?.toString()
+        val rawTitle = (title ?: convTitle)?.takeIf { it.isNotBlank() }
+        val rawBody = (bigText?.takeIf { it.isNotBlank() } ?: plainText?.takeIf { it.isNotBlank() } ?: styleText?.takeIf { it.isNotBlank() })
         val name = Rules.cleanChatName(style?.conversationTitle?.toString() ?: if (!group) title else null)
         val person = style?.messages?.lastOrNull()?.person
         val senderName = person?.name?.toString()?.takeIf { it.isNotBlank() }
@@ -351,7 +357,9 @@ class AlertListener : NotificationListenerService() {
         val ranking = Ranking()
         val importance = if (currentRanking?.getRanking(sbn.key, ranking) == true) ranking.importance else null
         val silent = importance != null && importance < android.app.NotificationManager.IMPORTANCE_DEFAULT
-        return MessageFrom(chatId, name, group, sender, silent)
+        @Suppress("DEPRECATION")
+        val priority = Rules.inferPriority(importance, n.priority, n.channelId)
+        return MessageFrom(chatId, name, group, sender, silent, title = rawTitle, body = rawBody, priority = priority)
     }
 
     /**

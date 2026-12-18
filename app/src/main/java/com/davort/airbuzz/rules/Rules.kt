@@ -7,6 +7,53 @@ enum class CallMode { CHOSEN, CONTACTS, ANYONE }
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
+/** Normalized notification urgency tier (maps both ntfy priorities 3/4/5 and Android importance/priority). */
+enum class MessagePriority {
+    DEFAULT, HIGH, MAX;
+
+    fun label(): String = when (this) {
+        DEFAULT -> "Default"
+        HIGH -> "High"
+        MAX -> "Urgent (Max)"
+    }
+
+    fun shortLabel(): String = when (this) {
+        DEFAULT -> "default priority"
+        HIGH -> "high priority"
+        MAX -> "urgent priority"
+    }
+}
+
+/** Which notification attribute a [MessageRule] evaluates. */
+enum class MatchField { TEXT_OR_TITLE, TITLE, TEXT, PRIORITY, REGEX }
+
+/**
+ * One user-configured custom vibration rule evaluated top-down on incoming messages,
+ * independent of the optional "Other messages" app list ([Settings.apps]).
+ * [pkg] null matches any app; otherwise scopes to that package.
+ * [pattern] holds comma-separated case-insensitive terms (for TEXT/TITLE/TEXT_OR_TITLE),
+ * a [MessagePriority] name for PRIORITY, or a regular expression for REGEX.
+ * [taps] is clamped to 1..5. [strong] null inherits [Settings.strong].
+ */
+data class MessageRule(
+    val id: String,
+    val pkg: String? = null,
+    val matchField: MatchField = MatchField.TEXT_OR_TITLE,
+    val pattern: String = "",
+    val taps: Int = 2,
+    val strong: Boolean? = null,
+    val bypassMerge: Boolean = false,
+    val enabled: Boolean = true,
+)
+
+/** Resolved vibration action for a message after top-down [MessageRule] matching or default fallback. */
+data class BuzzAction(
+    val taps: Int,
+    val strong: Boolean,
+    val bypassMerge: Boolean,
+    val matchedRuleId: String?,
+)
+
 /** A chosen caller: the name from the contact picker and its number in E.164 when it could be parsed. */
 data class Person(val name: String, val number: String?)
 
@@ -28,6 +75,12 @@ data class MessageFrom(
     val sender: Caller? = null,
     /** The phone shows it without sound or vibration, such as a chat muted in its app. */
     val silentOnPhone: Boolean = false,
+    /** Transient notification title for rule matching; never persisted to logs or storage. */
+    val title: String? = null,
+    /** Transient notification text for rule matching; never persisted to logs or storage. */
+    val body: String? = null,
+    /** Normalized notification priority tier (Default / High / Max). */
+    val priority: MessagePriority = MessagePriority.DEFAULT,
 )
 
 /**
@@ -67,6 +120,8 @@ data class Settings(
     val chats: Map<String, List<Chat>> = emptyMap(),
     /** The person chose "Not now" on the card that asks to list contacts who use a messaging app. */
     val contactsNotNow: Boolean = false,
+    /** User-configured message vibration rules evaluated top-down; first matching enabled rule wins. */
+    val messageRules: List<MessageRule> = emptyList(),
 )
 
 /** Who is calling, as far as the call notification says. */
@@ -87,8 +142,117 @@ sealed interface Outcome {
 
 object Rules {
     const val MERGE_MS = 15_000L
+    const val MIN_TAPS = 1
+    const val MAX_TAPS = 5
+    const val MAX_REGEX_INPUT_CHARS = 2_000
 
     private val phoneUtil: PhoneNumberUtil by lazy { PhoneNumberUtil.getInstance() }
+    private val termSplit = Regex("""[,;\n]+""")
+
+    /** Splits comma-, semicolon-, or newline-separated match keywords, trimming blanks. */
+    fun splitTerms(raw: String): List<String> =
+        raw.split(termSplit).map(String::trim).filter(String::isNotEmpty)
+
+    /** Returns null if [pattern] is a valid non-blank regular expression, otherwise a short error message. */
+    fun validateRegex(pattern: String): String? {
+        val trimmed = pattern.trim()
+        if (trimmed.isEmpty()) return "Enter a regular expression"
+        return runCatching {
+            Regex(trimmed, setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE))
+            null
+        }.getOrElse { it.message?.substringBefore('\n')?.take(80) ?: "Invalid regular expression" }
+    }
+
+    /** Parses a priority token such as "MAX", "HIGH", "DEFAULT" (or ntfy levels 3/4/5). */
+    fun parsePriority(raw: String): MessagePriority? = when (raw.trim().uppercase()) {
+        "MAX", "URGENT", "5" -> MessagePriority.MAX
+        "HIGH", "4" -> MessagePriority.HIGH
+        "DEFAULT", "NORMAL", "3" -> MessagePriority.DEFAULT
+        else -> null
+    }
+
+    /**
+     * Infers [MessagePriority] from Android notification importance, legacy priority, and channel ID
+     * (so both ntfy priority 3/4/5 channels and regular Android apps map cleanly).
+     */
+    fun inferPriority(importance: Int?, legacyPriority: Int, channelId: String?): MessagePriority {
+        val ch = channelId?.lowercase().orEmpty()
+        if (ch.contains("max") || ch.contains("urgent") || ch.contains("prio-5") ||
+            ch.contains("priority-5") || ch.contains("priority_5") || ch.endsWith("-5") || ch.endsWith("_5")) {
+            return MessagePriority.MAX
+        }
+        if (legacyPriority >= 2) return MessagePriority.MAX
+        if (ch.contains("high") || ch.contains("prio-4") ||
+            ch.contains("priority-4") || ch.contains("priority_4") || ch.endsWith("-4") || ch.endsWith("_4")) {
+            return MessagePriority.HIGH
+        }
+        if ((importance != null && importance >= 4) || legacyPriority >= 1) return MessagePriority.HIGH
+        return MessagePriority.DEFAULT
+    }
+
+    /** Whether a single [MessageRule] matches an eligible incoming message from [pkg]. */
+    fun matchesRule(rule: MessageRule, pkg: String, from: MessageFrom): Boolean {
+        if (!rule.enabled) return false
+        if (rule.pkg != null && rule.pkg != pkg) return false
+        return when (rule.matchField) {
+            MatchField.TEXT_OR_TITLE -> {
+                val terms = splitTerms(rule.pattern)
+                if (terms.isEmpty()) return false
+                val hay = listOfNotNull(from.title, from.body).joinToString("\n")
+                if (hay.isEmpty()) return false
+                terms.any { hay.contains(it, ignoreCase = true) }
+            }
+            MatchField.TITLE -> {
+                val terms = splitTerms(rule.pattern)
+                if (terms.isEmpty()) return false
+                val hay = from.title?.takeIf { it.isNotEmpty() } ?: return false
+                terms.any { hay.contains(it, ignoreCase = true) }
+            }
+            MatchField.TEXT -> {
+                val terms = splitTerms(rule.pattern)
+                if (terms.isEmpty()) return false
+                val hay = from.body?.takeIf { it.isNotEmpty() } ?: return false
+                terms.any { hay.contains(it, ignoreCase = true) }
+            }
+            MatchField.PRIORITY -> {
+                val target = parsePriority(rule.pattern) ?: return false
+                from.priority == target
+            }
+            MatchField.REGEX -> {
+                val pat = rule.pattern.trim()
+                if (pat.isEmpty()) return false
+                val hay = listOfNotNull(from.title, from.body).joinToString("\n").take(MAX_REGEX_INPUT_CHARS)
+                if (hay.isEmpty()) return false
+                runCatching {
+                    Regex(pat, setOf(RegexOption.IGNORE_CASE, RegexOption.MULTILINE)).containsMatchIn(hay)
+                }.getOrDefault(false)
+            }
+        }
+    }
+
+    /** First enabled [MessageRule] matching (pkg, from), evaluated top-down. */
+    fun matchMessageRule(pkg: String, from: MessageFrom, s: Settings): MessageRule? =
+        s.messageRules.firstOrNull { matchesRule(it, pkg, from) }
+
+    /** Resolves exact tap count, haptic strength, and merge override for an eligible message. */
+    fun resolveMessageAction(pkg: String, from: MessageFrom, s: Settings): BuzzAction {
+        val matched = matchMessageRule(pkg, from, s)
+        return if (matched != null) {
+            BuzzAction(
+                taps = matched.taps.coerceIn(MIN_TAPS, MAX_TAPS),
+                strong = matched.strong ?: s.strong,
+                bypassMerge = matched.bypassMerge,
+                matchedRuleId = matched.id,
+            )
+        } else {
+            BuzzAction(
+                taps = s.messageTaps.coerceIn(MIN_TAPS, MAX_TAPS),
+                strong = s.strong,
+                bypassMerge = false,
+                matchedRuleId = null,
+            )
+        }
+    }
 
     fun looksLikeNumber(text: String): Boolean = text.count(Char::isDigit) >= 5 && text.all { it.isDigit() || it in "+-() ./" }
 
@@ -167,21 +331,29 @@ object Rules {
         s.ringAnyway && s.ringAnywayPeople.any { matches(it, caller, region) }
 
     /**
-     * A chosen app buzzes for all its messages, or only for its chosen chats. Someone who can ring also buzzes when they
-     * message directly, from any app, even one not chosen; not in a group (Davor, 23 Nov). That counts only in Chosen
-     * mode: in Contacts or Anyone, it would make every direct message from anyone buzz.
+     * Whether [pkg] is explicitly watched via "Other messages" ([Settings.apps]) or any enabled
+     * per-app [MessageRule], used for lone group-summary recovery and diagnostic drop logs.
+     */
+    fun isExplicitlyWatchedApp(pkg: String, s: Settings): Boolean =
+        pkg in s.apps || s.messageRules.any { it.enabled && it.pkg == pkg }
+
+    /**
+     * Custom [Settings.messageRules] are evaluated first and independently of [Settings.apps] ("Other messages").
+     * If no custom rule matches, an app chosen in "Other messages" buzzes for all its messages (or only its chosen
+     * chats), and someone who can ring in Chosen mode buzzes when they message directly from any app (Davor, 23 Nov).
      */
     fun decideMessage(pkg: String, from: MessageFrom, s: Settings, m: Moment, lastBuzzForApp: Long?, region: String): Outcome {
         if (!s.enabled) return Outcome.Skip("AirBuzz is off")
-        if (!canRingDirect(from, s, region)) {
-            if (pkg !in s.apps) return Outcome.Skip("not chosen")
-            val only = s.chats[pkg]
-            if (only != null && only.none { chatMatches(it, from) }) return Outcome.Skip("chat not chosen")
+        val matchedRule = matchMessageRule(pkg, from, s)
+        val allowedByOther = pkg in s.apps && (s.chats[pkg]?.let { only -> only.any { chatMatches(it, from) } } ?: true)
+        if (matchedRule == null && !allowedByOther && !canRingDirect(from, s, region)) {
+            return Outcome.Skip(if (pkg in s.apps) "chat not chosen" else "not chosen")
         }
         // What the phone itself shows silently doesn't buzz the wrist either (Davor, 23 Nov).
         if (from.silentOnPhone) return Outcome.Skip("silent on the phone")
         quietReason(s, m)?.let { return Outcome.Skip(it) }
-        if (lastBuzzForApp != null && m.nowMs - lastBuzzForApp < MERGE_MS) return Outcome.Merge
+        val action = resolveMessageAction(pkg, from, s)
+        if (!action.bypassMerge && lastBuzzForApp != null && m.nowMs - lastBuzzForApp < MERGE_MS) return Outcome.Merge
         return Outcome.Buzz
     }
 }

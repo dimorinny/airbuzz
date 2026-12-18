@@ -11,3 +11,6 @@ store/screenshots/
 
 # Xcode
 xcuserdata/
+
+# Local release builds
+releases/

@@ -453,13 +453,15 @@ class Engine(private val app: Context) {
                 if (!merged) log.add(Entry(moment.nowMs, Kind.MESSAGE, pkg, appLabel, who, null, Result.MERGED))
             }
             Outcome.Buzz -> {
+                val action = Rules.resolveMessageAction(pkg, from, settings)
+                val cmdStrength = if (action.strong) AirHaptics.HIGH else AirHaptics.LOW
                 lastBuzzByApp[pkg] = moment.nowMs
-                val entry = Entry(moment.nowMs, Kind.MESSAGE, pkg, appLabel, who, null, Result.BUZZED)
+                val entry = Entry(moment.nowMs, Kind.MESSAGE, pkg, appLabel, who, null, Result.BUZZED, taps = action.taps)
                 log.add(entry)
                 val start = SystemClock.elapsedRealtime()
                 var latency: Long? = null
-                queue.addLast(Job(BandCommand.Taps(settings.messageTaps, strength), giveUpAt = start + MESSAGE_RETRY_FOR_MS,
-                    what = "$appLabel message", alertAt = start,
+                queue.addLast(Job(BandCommand.Taps(action.taps, cmdStrength), giveUpAt = start + MESSAGE_RETRY_FOR_MS,
+                    what = "$appLabel message (${action.taps}×)", alertAt = start,
                     missTitle = "${if (who != null) "$who on $appLabel" else "$appLabel message"} · your Fitbit Air didn’t buzz", alertKey = key,
                     buzzed = { latency = SystemClock.elapsedRealtime() - start }) { r ->
                     log.updateLast({ it.time == entry.time && it.pkg == pkg }) {
@@ -508,11 +510,12 @@ class Engine(private val app: Context) {
     // Test buzz and Try
 
     /** One Test buzz with the message pattern, reported step by step on the Test buzz screen. */
-    fun testBuzz(taps: Int = 1) {
+    fun testBuzz(taps: Int = 1, strongOverride: Boolean? = null) {
         if (testState.value?.result == null && testState.value != null) return
         val started = SystemClock.elapsedRealtime()
         testState.value = TestRun(started)
-        val job = Job(BandCommand.Taps(taps, strength), buzzed = {
+        val cmdStrength = if (strongOverride ?: settings.strong) AirHaptics.HIGH else AirHaptics.LOW
+        val job = Job(BandCommand.Taps(taps.coerceIn(Rules.MIN_TAPS, Rules.MAX_TAPS), cmdStrength), buzzed = {
             testState.value = testState.value?.copy(buzzedMs = SystemClock.elapsedRealtime() - started)
         }) { r ->
             testState.value = testState.value?.copy(result = r)

@@ -3,7 +3,10 @@ package com.davort.airbuzz.data
 import android.content.Context
 import com.davort.airbuzz.rules.CallMode
 import com.davort.airbuzz.rules.Chat
+import com.davort.airbuzz.rules.MatchField
+import com.davort.airbuzz.rules.MessageRule
 import com.davort.airbuzz.rules.Person
+import com.davort.airbuzz.rules.Rules
 import com.davort.airbuzz.rules.Settings
 import com.davort.airbuzz.rules.ThemeMode
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,84 +31,125 @@ class SettingsStore(context: Context) {
 
     private fun load(): Settings = prefs.getString("v1", null)?.let { runCatching { decode(JSONObject(it)) }.getOrNull() } ?: Settings()
 
-    private fun encode(s: Settings) = JSONObject().apply {
-        put("enabled", s.enabled)
-        put("callMode", s.callMode.name)
-        put("people", encodePeople(s.people))
-        put("apps", JSONArray(s.apps.toList()))
-        put("messageTaps", s.messageTaps)
-        put("strong", s.strong)
-        put("quietDnd", s.quietDnd)
-        put("quietHours", s.quietHours)
-        put("quietStart", s.quietStart)
-        put("quietEnd", s.quietEnd)
-        put("quietInUse", s.quietInUse)
-        put("pausedUntil", s.pausedUntil)
-        put("theme", s.theme.name)
-        put("lightAccent", s.lightAccent)
-        put("darkAccent", s.darkAccent)
-        put("onboarded", s.onboarded)
-        put("activityHinted", s.activityHinted)
-        put("ringAnyway", s.ringAnyway)
-        put("ringAnywayPeople", encodePeople(s.ringAnywayPeople))
-        put("hiddenCallers", JSONArray(s.hiddenCallers.toList()))
-        put("chats", JSONObject().apply {
-            s.chats.forEach { (pkg, list) ->
-                put(pkg, JSONArray(list.map { JSONObject().put("id", it.id ?: JSONObject.NULL).put("name", it.name).put("group", it.group) }))
-            }
-        })
-        put("contactsNotNow", s.contactsNotNow)
-    }
-
-    private fun decodeChats(o: JSONObject?): Map<String, List<Chat>>? = o?.let {
-        o.keys().asSequence().associateWith { pkg ->
-            val a = o.getJSONArray(pkg)
-            (0 until a.length()).map { i ->
-                val c = a.getJSONObject(i)
-                Chat(if (c.isNull("id")) null else c.getString("id"), c.getString("name"), c.optBoolean("group"))
-            }
+    internal companion object {
+        fun encode(s: Settings) = JSONObject().apply {
+            put("enabled", s.enabled)
+            put("callMode", s.callMode.name)
+            put("people", encodePeople(s.people))
+            put("apps", JSONArray(s.apps.toList()))
+            put("messageTaps", s.messageTaps)
+            put("strong", s.strong)
+            put("quietDnd", s.quietDnd)
+            put("quietHours", s.quietHours)
+            put("quietStart", s.quietStart)
+            put("quietEnd", s.quietEnd)
+            put("quietInUse", s.quietInUse)
+            put("pausedUntil", s.pausedUntil)
+            put("theme", s.theme.name)
+            put("lightAccent", s.lightAccent)
+            put("darkAccent", s.darkAccent)
+            put("onboarded", s.onboarded)
+            put("activityHinted", s.activityHinted)
+            put("ringAnyway", s.ringAnyway)
+            put("ringAnywayPeople", encodePeople(s.ringAnywayPeople))
+            put("hiddenCallers", JSONArray(s.hiddenCallers.toList()))
+            put("chats", JSONObject().apply {
+                s.chats.forEach { (pkg, list) ->
+                    put(pkg, JSONArray(list.map { JSONObject().put("id", it.id ?: JSONObject.NULL).put("name", it.name).put("group", it.group) }))
+                }
+            })
+            put("contactsNotNow", s.contactsNotNow)
+            put("messageRules", encodeMessageRules(s.messageRules))
         }
-    }
 
-    private fun encodePeople(people: List<Person>) =
-        JSONArray(people.map { JSONObject().put("name", it.name).put("number", it.number ?: JSONObject.NULL) })
-
-    private fun decodePeople(a: JSONArray?): List<Person>? = a?.let {
-        (0 until a.length()).map { i ->
-            val p = a.getJSONObject(i)
-            Person(p.getString("name"), if (p.isNull("number")) null else p.getString("number"))
-        }
-    }
-
-    private fun decode(o: JSONObject): Settings {
-        val d = Settings()
-        val people = decodePeople(o.optJSONArray("people")) ?: d.people
-        val apps = o.optJSONArray("apps")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: d.apps
-        return Settings(
-            enabled = o.optBoolean("enabled", d.enabled),
-            callMode = runCatching { CallMode.valueOf(o.getString("callMode")) }.getOrDefault(d.callMode),
-            people = people,
-            apps = apps,
-            messageTaps = o.optInt("messageTaps", d.messageTaps),
-            strong = o.optBoolean("strong", d.strong),
-            quietDnd = o.optBoolean("quietDnd", d.quietDnd),
-            quietHours = o.optBoolean("quietHours", d.quietHours),
-            quietStart = o.optInt("quietStart", d.quietStart),
-            quietEnd = o.optInt("quietEnd", d.quietEnd),
-            quietInUse = o.optBoolean("quietInUse", d.quietInUse),
-            pausedUntil = o.optLong("pausedUntil", d.pausedUntil),
-            theme = runCatching { ThemeMode.valueOf(o.getString("theme")) }.getOrDefault(d.theme),
-            lightAccent = o.optInt("lightAccent", d.lightAccent),
-            darkAccent = o.optInt("darkAccent", d.darkAccent),
-            // Settings saved before 0.4 belong to someone who already set AirBuzz up.
-            onboarded = o.optBoolean("onboarded", true),
-            activityHinted = o.optBoolean("activityHinted", d.activityHinted),
-            ringAnyway = o.optBoolean("ringAnyway", d.ringAnyway),
-            ringAnywayPeople = decodePeople(o.optJSONArray("ringAnywayPeople")) ?: d.ringAnywayPeople,
-            hiddenCallers = o.optJSONArray("hiddenCallers")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: d.hiddenCallers,
-            chats = decodeChats(o.optJSONObject("chats")) ?: d.chats,
-            contactsNotNow = o.optBoolean("contactsNotNow", d.contactsNotNow),
+        private fun encodeMessageRules(rules: List<MessageRule>) = JSONArray(
+            rules.map { r ->
+                JSONObject().apply {
+                    put("id", r.id)
+                    put("pkg", r.pkg ?: JSONObject.NULL)
+                    put("matchField", r.matchField.name)
+                    put("pattern", r.pattern)
+                    put("taps", r.taps.coerceIn(Rules.MIN_TAPS, Rules.MAX_TAPS))
+                    put("strong", r.strong ?: JSONObject.NULL)
+                    put("bypassMerge", r.bypassMerge)
+                    put("enabled", r.enabled)
+                }
+            }
         )
+
+        private fun decodeMessageRules(a: JSONArray?): List<MessageRule>? = a?.let {
+            (0 until it.length()).mapNotNull { i ->
+                runCatching {
+                    val o = it.getJSONObject(i)
+                    val id = o.optString("id").takeIf { s -> s.isNotBlank() } ?: return@runCatching null
+                    val pkg = if (!o.has("pkg") || o.isNull("pkg")) null else o.optString("pkg").takeIf { s -> s.isNotBlank() }
+                    val field = runCatching { MatchField.valueOf(o.optString("matchField")) }.getOrDefault(MatchField.TEXT_OR_TITLE)
+                    val strong = if (!o.has("strong") || o.isNull("strong")) null else o.getBoolean("strong")
+                    MessageRule(
+                        id = id,
+                        pkg = pkg,
+                        matchField = field,
+                        pattern = o.optString("pattern", ""),
+                        taps = o.optInt("taps", 2).coerceIn(Rules.MIN_TAPS, Rules.MAX_TAPS),
+                        strong = strong,
+                        bypassMerge = o.optBoolean("bypassMerge", false),
+                        enabled = o.optBoolean("enabled", true),
+                    )
+                }.getOrNull()
+            }
+        }
+
+        private fun decodeChats(o: JSONObject?): Map<String, List<Chat>>? = o?.let {
+            o.keys().asSequence().associateWith { pkg ->
+                val a = o.getJSONArray(pkg)
+                (0 until a.length()).map { i ->
+                    val c = a.getJSONObject(i)
+                    Chat(if (c.isNull("id")) null else c.getString("id"), c.getString("name"), c.optBoolean("group"))
+                }
+            }
+        }
+
+        private fun encodePeople(people: List<Person>) =
+            JSONArray(people.map { JSONObject().put("name", it.name).put("number", it.number ?: JSONObject.NULL) })
+
+        private fun decodePeople(a: JSONArray?): List<Person>? = a?.let {
+            (0 until a.length()).map { i ->
+                val p = a.getJSONObject(i)
+                Person(p.getString("name"), if (p.isNull("number")) null else p.getString("number"))
+            }
+        }
+
+        fun decode(o: JSONObject): Settings {
+            val d = Settings()
+            val people = decodePeople(o.optJSONArray("people")) ?: d.people
+            val apps = o.optJSONArray("apps")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: d.apps
+            return Settings(
+                enabled = o.optBoolean("enabled", d.enabled),
+                callMode = runCatching { CallMode.valueOf(o.getString("callMode")) }.getOrDefault(d.callMode),
+                people = people,
+                apps = apps,
+                messageTaps = o.optInt("messageTaps", d.messageTaps).coerceIn(Rules.MIN_TAPS, Rules.MAX_TAPS),
+                strong = o.optBoolean("strong", d.strong),
+                quietDnd = o.optBoolean("quietDnd", d.quietDnd),
+                quietHours = o.optBoolean("quietHours", d.quietHours),
+                quietStart = o.optInt("quietStart", d.quietStart),
+                quietEnd = o.optInt("quietEnd", d.quietEnd),
+                quietInUse = o.optBoolean("quietInUse", d.quietInUse),
+                pausedUntil = o.optLong("pausedUntil", d.pausedUntil),
+                theme = runCatching { ThemeMode.valueOf(o.getString("theme")) }.getOrDefault(d.theme),
+                lightAccent = o.optInt("lightAccent", d.lightAccent),
+                darkAccent = o.optInt("darkAccent", d.darkAccent),
+                // Settings saved before 0.4 belong to someone who already set AirBuzz up.
+                onboarded = o.optBoolean("onboarded", true),
+                activityHinted = o.optBoolean("activityHinted", d.activityHinted),
+                ringAnyway = o.optBoolean("ringAnyway", d.ringAnyway),
+                ringAnywayPeople = decodePeople(o.optJSONArray("ringAnywayPeople")) ?: d.ringAnywayPeople,
+                hiddenCallers = o.optJSONArray("hiddenCallers")?.let { a -> (0 until a.length()).map { a.getString(it) }.toSet() } ?: d.hiddenCallers,
+                chats = decodeChats(o.optJSONObject("chats")) ?: d.chats,
+                contactsNotNow = o.optBoolean("contactsNotNow", d.contactsNotNow),
+                messageRules = decodeMessageRules(o.optJSONArray("messageRules")) ?: d.messageRules,
+            )
+        }
     }
 }
 
@@ -133,6 +177,8 @@ data class Entry(
     val chatId: String? = null,
     /** A call the phone app reported as missed right after it stopped ringing. */
     val missed: Boolean = false,
+    /** Number of wrist taps scheduled for a buzzed message, when recorded. */
+    val taps: Int? = null,
 )
 
 /** A week of alerts, kept in a JSON file in the app's private storage. */
@@ -183,6 +229,7 @@ class ActivityLog(context: Context) {
                 put("rang", e.rangMs ?: JSONObject.NULL); put("lat", e.latencyMs ?: JSONObject.NULL)
                 put("chat", e.chatId ?: JSONObject.NULL)
                 if (e.missed) put("miss", true)
+                if (e.taps != null) put("taps", e.taps)
             })
         }
         runCatching { file.writeText(a.toString()) }
@@ -200,6 +247,7 @@ class ActivityLog(context: Context) {
                 latencyMs = if (o.isNull("lat")) null else o.getLong("lat"),
                 chatId = if (!o.has("chat") || o.isNull("chat")) null else o.getString("chat"),
                 missed = o.optBoolean("miss", false),
+                taps = if (!o.has("taps") || o.isNull("taps")) null else o.optInt("taps").takeIf { it > 0 },
             )
         }
     }.getOrDefault(emptyList())
