@@ -254,7 +254,14 @@ def main() -> int:
     taps_while_away = http_json(band, "GET", "/events")["haptic_taps"]
     assert len(taps_while_away) == 0, f"Expected 0 taps while out of range, got {taps_while_away}"
     missed_notifs_before = adb.active_airbuzz_notifications()
-    print(f"  Both alerts queued for reconnect (0 taps while away; AirBuzz status bar notifs: {len(missed_notifs_before)})")
+    assert len(missed_notifs_before) == 0, (
+        f"Expected 0 loud missed complaint notifications while waiting for reconnect, got: {missed_notifs_before}"
+    )
+    entries_while_away = [e for e in adb.activity_entries() if e.get("w") in ("Missed Ping", "Missed Alert")]
+    assert len(entries_while_away) == 2 and all(e.get("why") == "waiting for Fitbit Air" for e in entries_while_away), (
+        f"Expected both entries quietly 'waiting for Fitbit Air', got {entries_while_away}"
+    )
+    print(f"  Both alerts quietly queued for reconnect (0 taps, 0 missed complaints, ActivityLog='waiting for Fitbit Air')")
 
     # Walk back into BLE range! Android autoConnect=true reconnects automatically.
     print("  Walking virtual Fitbit Air back in range (POST /in_range)...")
@@ -357,10 +364,66 @@ def main() -> int:
     time.sleep(10.0)
     taps = http_json(band, "GET", "/events")["haptic_taps"]
     assert len(taps) == 0, f"Expected 0 taps after unlock cleared queue, got {taps}"
-    print("PASS S4: Unlocking phone cancelled reconnect catch-up cleanly -> 0 taps after reconnect!")
+    s4_entries = [e for e in adb.activity_entries() if e.get("w") == "Seen Ping"]
+    assert len(s4_entries) == 1 and s4_entries[0]["r"] == "SKIPPED", (
+        f"Expected Seen Ping entry updated to SKIPPED after unlock, got {s4_entries}"
+    )
+    assert len(adb.active_airbuzz_notifications()) == 0, "Expected 0 complaint notifications in S4"
+    print("PASS S4: Unlocking phone cancelled reconnect catch-up cleanly -> 0 taps, entry SKIPPED, 0 complaints!")
+
+    # ------------------------------------------------------------------
+    # Scenario 5: Deep Doze + Out of Range -> Wake Check + Quiet Queue -> Auto Reconnect Delivery
+    # ------------------------------------------------------------------
+    print("\n=== Scenario 5: Real Android Deep Doze -> Out of Range -> Quiet Queue -> Reconnect Delivery ===")
+    time.sleep(16.0)
+    log_before_s5 = len(adb.debug_log())
+    http_json(band, "POST", "/clear_events")
+    http_json(band, "POST", "/out_of_range")
+    wait_until("BLE link dropped for S5", lambda: not http_json(band, "GET", "/status")["connected"], timeout_s=15.0)
+
+    try:
+        adb.sleep_screen()
+        adb.shell("dumpsys battery unplug", check=False)
+        adb.shell("dumpsys deviceidle force-idle", check=False)
+        time.sleep(1.5)
+        adb.post_notification("s5_doze", "Doze Ping", "💬 Message arrived in Deep Doze while away")
+
+        # Wait for the 25s connect timeout (or AlarmManager WAKE_CHECK) to cleanly queue it without hanging
+        wait_until(
+            "S5 Doze message quietly queued for reconnect",
+            lambda: "for Fitbit Air reconnect" in adb.debug_log()[log_before_s5:],
+            timeout_s=55.0,
+            poll_s=1.0,
+        )
+        assert len(adb.active_airbuzz_notifications()) == 0, (
+            f"Expected 0 missed complaint notifications during Deep Doze wait, got: {adb.active_airbuzz_notifications()}"
+        )
+        # Trigger WAKE_CHECK broadcast explicitly while still in Deep Doze to confirm ActionReceiver path
+        adb.shell(f"am broadcast -a com.davort.airbuzz.WAKE_CHECK -n {PKG}/com.davort.airbuzz.service.ActionReceiver")
+        time.sleep(1.5)
+
+        print("  Walking virtual Fitbit Air back in range while Cuttlefish is STILL in Deep Doze...")
+        http_json(band, "POST", "/in_range")
+        ev = wait_until(
+            "Deep Doze auto-reconnect delivers 2x LOW catch-up",
+            lambda: http_json(band, "GET", "/events") if len(http_json(band, "GET", "/events")["haptic_taps"]) >= 2 else None,
+            timeout_s=35.0,
+        )
+        time.sleep(2.0)
+        taps = http_json(band, "GET", "/events")["haptic_taps"]
+        assert len(taps) == 2 and all(t["strength"] == 2 for t in taps), f"Expected 2 LOW taps in S5, got {taps}"
+        s5_entries = [e for e in adb.activity_entries() if e.get("w") == "Doze Ping"]
+        assert len(s5_entries) == 1 and s5_entries[0]["r"] == "BUZZED" and s5_entries[0].get("why") == "delivered on reconnect", (
+            f"Expected Doze Ping BUZZED / 'delivered on reconnect', got {s5_entries}"
+        )
+        assert len(adb.active_airbuzz_notifications()) == 0, "Expected 0 complaint notifications after S5 delivery"
+        print("PASS S5: Deep Doze connect timed out cleanly (no freeze, no complaint), autoConnect woke phone and delivered 2x LOW!")
+    finally:
+        adb.shell("dumpsys deviceidle unforce", check=False)
+        adb.shell("dumpsys battery reset", check=False)
 
     print("\n============================================================")
-    print("ALL 4 REAL-BLE CUTTLEFISH E2E SCENARIOS PASSED!")
+    print("ALL 5 REAL-BLE CUTTLEFISH E2E SCENARIOS PASSED!")
     print("============================================================")
     return 0
 
