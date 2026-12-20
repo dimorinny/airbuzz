@@ -11,14 +11,18 @@ import com.davort.airbuzz.R
 import com.davort.airbuzz.engine
 import com.davort.airbuzz.ui.MainActivity
 
-/** Silence from the "Ringing your Fitbit Air" notification. */
+/** Silence from the "Ringing your Fitbit Air" notification, and Doze-safe wake checks for BLE reconnect. */
 class ActionReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == ACTION_SILENCE) context.engine.silence()
+        when (intent.action) {
+            ACTION_SILENCE -> context.engine.silence()
+            ACTION_WAKE_CHECK -> context.engine.onWakeCheck()
+        }
     }
 
     companion object {
         const val ACTION_SILENCE = "com.davort.airbuzz.SILENCE"
+        const val ACTION_WAKE_CHECK = "com.davort.airbuzz.WAKE_CHECK"
     }
 }
 

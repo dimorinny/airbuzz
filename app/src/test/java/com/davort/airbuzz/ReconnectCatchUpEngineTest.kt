@@ -81,6 +81,8 @@ class ReconnectCatchUpEngineTest {
         engine.clockMs = { fakeNow }
         engine.messageRetryForMs = 0L // fail immediately after 1st failed attempt for deterministic tests
         engine.reconnectDeliverDelayMs = 3_200L
+        engine.canReachBandHardware = { true }
+        engine.wakeAlarmScheduler = {}
         engine.isShowing = { true }
         engine.currentMoment = { Moment(nowMs = fakeNow, minuteOfDay = 14 * 60, doNotDisturb = false, phoneInUse = false) }
         engine.store.update {
@@ -391,5 +393,90 @@ class ReconnectCatchUpEngineTest {
         engine.onMessage("k2", ntfy, "ntfy", "Ping", MessageFrom(body = "💬 IgnoredForReconnect"), m0.copy(nowMs = fakeNow), fakeNow)
         flushMain()
         assertTrue(engine.reconnectQueue.isEmpty)
+    }
+
+    @Test
+    fun recoverableOutOfReachDefersQuietlyWithoutMissedComplaintAndUsesWakeAlarm() {
+        val app = ApplicationProvider.getApplicationContext<AirBuzzApp>()
+        val nm = app.getSystemService(android.app.NotificationManager::class.java)
+        nm.cancelAll()
+
+        val engine = setupEngine(buzzOnReconnect = true)
+        val alarmCalls = mutableListOf<Long?>()
+        engine.wakeAlarmScheduler = { alarmCalls += it }
+        var bandInRange = false
+        val delivered = mutableListOf<BandCommand.Taps>()
+        engine.runBand = { cmd, buzzed, done ->
+            val t = cmd as BandCommand.Taps
+            if (bandInRange) { delivered += t; buzzed(); done(okResult(t.count)) } else done(failResult())
+        }
+
+        engine.onBandLinkChanged(false)
+        val t0 = fakeNow
+        val m0 = Moment(nowMs = t0, minuteOfDay = 14 * 60, doNotDisturb = false, phoneInUse = false)
+        engine.onMessage("k-quiet", ntfy, "ntfy", "gmail", MessageFrom(title = "gmail", body = "💬 Новое письмо"), m0, t0)
+        flushMain()
+
+        // Queued silently: NO loud "your Fitbit Air didn't buzz" notification, ActivityLog shows waiting, wake alarm armed
+        assertEquals(1, engine.reconnectQueue.size)
+        assertFalse(com.davort.airbuzz.service.Notifications.missedShowing(app))
+        val waitingEntry = engine.log.entries.value.last { it.time == t0 && it.pkg == ntfy }
+        assertEquals(Engine.WAITING_RECONNECT_REASON, waitingEntry.reason)
+        assertEquals("Waiting for your Fitbit Air", com.davort.airbuzz.ui.describe(waitingEntry).second)
+        assertTrue("Expected Doze wake alarm to be scheduled", alarmCalls.any { it != null && it > 0L })
+
+        // Reconnect succeeds -> delivers 2x, updates ActivityLog to delivered on reconnect, cancels wake alarm
+        bandInRange = true
+        engine.onBandLinkChanged(true)
+        flushMain(3_500L)
+        assertEquals(1, delivered.size)
+        assertEquals(2, delivered[0].count)
+        assertTrue(engine.reconnectQueue.isEmpty)
+        val deliveredEntry = engine.log.entries.value.last { it.time == t0 && it.pkg == ntfy }
+        assertEquals(Result.BUZZED, deliveredEntry.result)
+        assertEquals(Engine.RECONNECT_REASON, deliveredEntry.reason)
+        assertEquals(null, alarmCalls.last())
+    }
+
+    @Test
+    fun unrecoverableFailureStillNotifiesAndWakeCheckExpiresStaleWaitingAlerts() {
+        val app = ApplicationProvider.getApplicationContext<AirBuzzApp>()
+        val nm = app.getSystemService(android.app.NotificationManager::class.java)
+        nm.cancelAll()
+
+        // 1. Hardware unavailable (e.g. Bluetooth off / no paired Air) -> MUST still notify user immediately
+        val engine = setupEngine(buzzOnReconnect = true)
+        engine.canReachBandHardware = { false }
+        engine.runBand = { _, _, done -> done(failResult("Bluetooth is off.")) }
+        val t0 = fakeNow
+        val m0 = Moment(nowMs = t0, minuteOfDay = 14 * 60, doNotDisturb = false, phoneInUse = false)
+        engine.onMessage("k-bt-off", ntfy, "ntfy", "gmail", MessageFrom(body = "💬 BT off"), m0, t0)
+        flushMain()
+        assertTrue(com.davort.airbuzz.service.Notifications.missedShowing(app))
+
+        // 2. Unlocking while waiting marks entry as seen (SKIPPED), and >4h expiry marks as FAILED
+        nm.cancelAll()
+        engine.canReachBandHardware = { true }
+        engine.runBand = { _, _, done -> done(failResult()) }
+        fakeNow += 30_000L
+        val t1 = fakeNow
+        engine.onMessage("k-unlock", ntfy, "ntfy", "gmail", MessageFrom(body = "💬 Unlock"), m0.copy(nowMs = t1), t1)
+        flushMain()
+        assertEquals(Engine.WAITING_RECONNECT_REASON, engine.log.entries.value.last { it.time == t1 }.reason)
+        engine.onUnlocked()
+        assertEquals(Result.SKIPPED, engine.log.entries.value.last { it.time == t1 }.result)
+
+        fakeNow += 30_000L
+        val t2 = fakeNow
+        engine.onMessage("k-expire", ntfy, "ntfy", "gmail", MessageFrom(body = "💬 Expire"), m0.copy(nowMs = t2), t2)
+        flushMain()
+        assertEquals(Engine.WAITING_RECONNECT_REASON, engine.log.entries.value.last { it.time == t2 }.reason)
+        // Advance > 4 hours and run Doze wake check
+        fakeNow += com.davort.airbuzz.rules.ReconnectQueue.DEFAULT_MAX_AGE_MS + 60_000L
+        engine.onWakeCheck()
+        assertTrue(engine.reconnectQueue.isEmpty)
+        val expiredEntry = engine.log.entries.value.last { it.time == t2 }
+        assertEquals(Result.FAILED, expiredEntry.result)
+        assertEquals("Couldn’t reach your Fitbit Air", com.davort.airbuzz.ui.describe(expiredEntry).second)
     }
 }

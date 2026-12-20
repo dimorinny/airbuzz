@@ -99,7 +99,7 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
         val RX: UUID = UUID.fromString("abbaff02-e56a-484c-b832-8b17cf6cbfe8")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
-        const val CONNECT_TIMEOUT_MS = 45_000L
+        const val CONNECT_TIMEOUT_MS = 25_000L
         const val HANDSHAKE_TIMEOUT_MS = 6_000L
         /**
          * The wait after a lost race before the next handshake. 0.9.15 tried 0.7 s; back to 1.5 s, the value measured
@@ -108,9 +108,9 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
         const val LOST_RACE_RETRY_MS = 1_500L
         /**
          * A command still running this long after it started is ended by [checkStuck]: before its secure session (the
-         * 45 s connect timeout should have ended it), or at all (a 60 s ring and its hand-off fit inside).
+         * 25 s connect timeout should have ended it), or at all (a 60 s ring and its hand-off fit inside).
          */
-        const val STUCK_BEFORE_SESSION_MS = 50_000L
+        const val STUCK_BEFORE_SESSION_MS = 30_000L
         const val STUCK_MS = 100_000L
         const val MAX_HANDSHAKE_ATTEMPTS = 3
         const val TLS_UNKNOWN_IDENTITY = -10601
@@ -135,6 +135,12 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
         /** After a drop or a failed attempt the open link is asked for again after this, doubling up to [WARM_RETRY_MAX_MS]. */
         const val WARM_RETRY_MS = 5_000L
         const val WARM_RETRY_MAX_MS = 30 * 60_000L
+        /** Capped warm-link retry backoff while missed alerts are queued for reconnect. */
+        const val WARM_RETRY_PENDING_MAX_MS = 30_000L
+        /** Brief settle delay before re-arming hardware autoConnect after closing a failed fresh connect. */
+        const val WARM_RECONNECT_IMMEDIATE_MS = 500L
+        /** Periodic Doze-safe safety check while waiting for Fitbit Air reconnect. */
+        const val RECONNECT_WAKE_CHECK_MS = 90_000L
         /**
          * How often the step log records the phone's battery, to measure what the open link costs. The Air's can't be
          * read: it offers no battery level among its 8 services (12 Nov).
@@ -374,6 +380,12 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
     var wantBattery: () -> Boolean = { false }
     /** Called on the main thread with each battery reading. */
     var onBattery: (AirBattery.Reading) -> Unit = {}
+    /** True when missed alerts are waiting for the Fitbit Air to return in range. */
+    var hasPendingReconnect: () -> Boolean = { false }
+    /** Schedules a Doze-safe AlarmManager wake-up in [delayMs] ms so Deep Doze cannot freeze connect/warm timers. */
+    var scheduleWakeAlarm: (Long) -> Unit = {}
+    /** Cancels any pending Doze-safe AlarmManager wake-up. */
+    var cancelWakeAlarm: () -> Unit = {}
 
     fun findBondedAir(): BluetoothDevice? {
         val adapter = context.getSystemService(BluetoothManager::class.java)?.adapter ?: return null
@@ -412,6 +424,7 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
         if (context.getSystemService(BluetoothManager::class.java)?.adapter?.isEnabled == false) return fail("Bluetooth is off.")
         val device = findBondedAir() ?: return fail("No paired Fitbit Air. Pair it in the Google Health app first.")
         main.postDelayed(connectTimeout, CONNECT_TIMEOUT_MS)
+        scheduleWakeAlarm(CONNECT_TIMEOUT_MS + 2_000L)
         awaitingSubscribe = true
         val open = gatt
         if (keepLinkOpen && open != null && linkUp && !warming && !rediscovering && SystemClock.elapsedRealtime() - linkReadyAt >= SETTLE_MS) {
@@ -449,6 +462,10 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
     fun checkStuck() {
         if (!busy) return
         val ran = SystemClock.elapsedRealtime() - startedAt
+        if (!sessionStarted && ran >= CONNECT_TIMEOUT_MS && ran < STUCK_BEFORE_SESSION_MS) {
+            fail("Couldn’t reach your Fitbit Air within ${CONNECT_TIMEOUT_MS / 1000} s.")
+            return
+        }
         if (ran < (if (sessionStarted) STUCK_MS else STUCK_BEFORE_SESSION_MS)) return
         log("Command stuck for ${ran / 1000} s (session ${if (sessionStarted) "started" else "not started"}, " +
             "$handshakeAttempts handshakes, retry timer ${if (handshakeDeadline != null) "set" else "none"}, " +
@@ -456,6 +473,42 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
         sessionStarted = false
         disposeSession()
         fail("AirBuzz stopped waiting for your Fitbit Air. Try again in a moment.")
+    }
+
+    /** Ensures hardware autoConnect=true is armed promptly while missed alerts wait for reconnect. */
+    fun ensureWarmForReconnect() {
+        if (!keepLinkOpen || busy) return
+        if (gatt != null && linkUp && !warming) return
+        warmDelay = WARM_RETRY_MS
+        if (gatt == null) {
+            main.removeCallbacks(warmRetry)
+            main.postDelayed(warmRetry, WARM_RECONNECT_IMMEDIATE_MS)
+            scheduleWakeAlarm(WARM_RECONNECT_IMMEDIATE_MS + 5_000L)
+        } else {
+            scheduleWakeAlarm(RECONNECT_WAKE_CHECK_MS)
+        }
+    }
+
+    /** Called from a Doze-safe AlarmManager wake to clear frozen connect attempts or re-arm autoConnect. */
+    fun onWakeCheck() {
+        checkStuck()
+        if (busy) {
+            scheduleWakeAlarm(CONNECT_TIMEOUT_MS + 2_000L)
+            return
+        }
+        if (!keepLinkOpen || !hasPendingReconnect()) {
+            cancelWakeAlarm()
+            return
+        }
+        if (gatt == null) {
+            warmDelay = WARM_RETRY_MS
+            warmUp()
+            scheduleWakeAlarm(RECONNECT_WAKE_CHECK_MS)
+        } else if (linkUp && !warming) {
+            onLink(true)
+        } else {
+            scheduleWakeAlarm(RECONNECT_WAKE_CHECK_MS)
+        }
     }
 
     /** Ends a ring after its current tap, or abandons a command that has not reached the Air yet. */
@@ -486,8 +539,12 @@ class AirBand(private val context: Context, private val log: (String) -> Unit) {
     private fun scheduleWarm() {
         if (!keepLinkOpen) return
         main.removeCallbacks(warmRetry)
-        main.postDelayed(warmRetry, warmDelay)
-        warmDelay = minOf(warmDelay * 2, WARM_RETRY_MAX_MS)
+        val pending = hasPendingReconnect()
+        val maxDelay = if (pending) WARM_RETRY_PENDING_MAX_MS else WARM_RETRY_MAX_MS
+        val delay = minOf(warmDelay, maxDelay)
+        main.postDelayed(warmRetry, delay)
+        if (pending) scheduleWakeAlarm(delay + 2_000L)
+        warmDelay = minOf(warmDelay * 2, maxDelay)
     }
 
     /** The open link failed between commands; drop it and ask for it again later. */

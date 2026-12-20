@@ -26,8 +26,8 @@ android {
         applicationId = "com.davort.airbuzz.custom"
         minSdk = 28
         targetSdk = 36
-        versionCode = 117
-        versionName = "0.9.28-custom"
+        versionCode = 118
+        versionName = "0.9.29-custom"
     }
     signingConfigs {
         if (releaseKeystore != null) create("release") {

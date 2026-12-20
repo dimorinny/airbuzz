@@ -63,13 +63,31 @@ class ReconnectQueue(
     }
 
     /** Removes a pending buzz whose notification was dismissed by the user. */
-    fun removeByKey(alertKey: String): Boolean = items.removeAll { it.alertKey == alertKey }
+    fun removeByKey(alertKey: String): Boolean = removeByKeyReturning(alertKey) != null
+
+    /** Removes and returns the pending buzz matching [alertKey], or null if absent. */
+    fun removeByKeyReturning(alertKey: String): PendingBuzz? {
+        val idx = items.indexOfFirst { it.alertKey == alertKey }
+        if (idx < 0) return null
+        return items.removeAt(idx)
+    }
 
     /** Removes all pending buzzes (e.g. phone unlocked or AirBuzz turned off). */
-    fun clear(): Int {
-        val n = items.size
+    fun clear(): Int = clearReturning().size
+
+    /** Removes and returns all pending buzzes. */
+    fun clearReturning(): List<PendingBuzz> {
+        if (items.isEmpty()) return emptyList()
+        val copy = items.toList()
         items.clear()
-        return n
+        return copy
+    }
+
+    /** Removes and returns any queued items older than [maxAgeMs]. */
+    fun pruneExpiredReturning(nowMs: Long): List<PendingBuzz> {
+        val expired = items.filter { nowMs - it.queuedAtMs > maxAgeMs }
+        if (expired.isNotEmpty()) items.removeAll(expired.toSet())
+        return expired
     }
 
     /**

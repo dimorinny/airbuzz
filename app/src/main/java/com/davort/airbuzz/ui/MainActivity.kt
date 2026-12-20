@@ -728,7 +728,8 @@ fun HistoryRow(e: Entry) {
         HGap(10)
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, style = Type.bodyMedium, color = if (e.fate == Fate.IGNORED) a.muted else a.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(detail, style = Type.small, color = if (e.fate == Fate.FAILED) a.warn else a.muted)
+            val isWaitingReconnect = e.fate == Fate.FAILED && e.reason == com.davort.airbuzz.Engine.WAITING_RECONNECT_REASON
+            Text(detail, style = Type.small, color = if (e.fate == Fate.FAILED && !isWaitingReconnect) a.warn else a.muted)
         }
     }
 }
@@ -749,7 +750,11 @@ fun describe(e: Entry): Pair<String, String> {
             e.taps != null -> "Buzzed ${e.taps}×"
             else -> "Buzzed"
         }
-        Fate.FAILED -> if (call) "$callWord, couldn’t reach your Fitbit Air" else "Couldn’t reach your Fitbit Air"
+        Fate.FAILED -> when {
+            call -> "$callWord, couldn’t reach your Fitbit Air"
+            e.reason == com.davort.airbuzz.Engine.WAITING_RECONNECT_REASON -> "Waiting for your Fitbit Air"
+            else -> "Couldn’t reach your Fitbit Air"
+        }
         // An app or caller that wasn't picked reads "Ignored", the word the Today line and Activity count it under.
         // Only the first letter is lowered after "Call, ", so names such as Fitbit Air and AirBuzz keep their capitals.
         Fate.IGNORED -> (if (e.reason == "not chosen") "Ignored" else reasonLabel(e)).let { if (call) "$callWord, ${if (it.startsWith("AirBuzz")) it else it.replaceFirstChar(Char::lowercase)}" else it }
